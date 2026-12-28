@@ -9,6 +9,7 @@ import {
   fetchFollowerCount,
   fetchOwnPosts,
   fetchPostInsights,
+  orNull,
   ThreadsAPIError,
 } from "./threads-api.ts";
 import type { Account } from "./tool-kit.ts";
@@ -81,8 +82,9 @@ export async function syncAccount(
   const token = account.access_token;
   const id = account.threads_user_id;
   if (!token) return { posts: 0, truncated: false };
+  const upToNow = Date.now() - until.getTime() < 60_000;
   try {
-    const fetched = await fetchOwnPosts(token, since, until, MAX_POSTS + 1);
+    const fetched = await fetchOwnPosts(token, since, upToNow ? null : until, MAX_POSTS + 1);
     const truncated = fetched.length > MAX_POSTS;
     // A repost of someone else's post is listed too, but it isn't theirs.
     const posts = fetched.slice(0, MAX_POSTS).filter((post) => post.media_type !== "REPOST_FACADE");
@@ -92,10 +94,12 @@ export async function syncAccount(
         return await fetchPostInsights(token, post.id);
       } catch (error) {
         if (error instanceof ThreadsAPIError && error.isAuthError) throw error;
-        return null; // One post's numbers missing is no reason to lose the rest.
+        // One post's numbers missing is no reason to lose the rest.
+        console.error("post insights unavailable", error instanceof Error ? error.message : error);
+        return null;
       }
     });
-    const followers = await fetchFollowerCount(token).catch(() => null);
+    const followers = await orNull("follower count", fetchFollowerCount(token));
     const now = new Date();
     const day = now.toISOString().slice(0, 10);
 
@@ -157,7 +161,7 @@ export async function syncAccount(
             followers = excluded.followers, captured_at = excluded.captured_at`;
       }
       // Only a reading that reaches the present says anything about freshness.
-      if (now.getTime() - until.getTime() < 60_000) {
+      if (upToNow) {
         await tx`
           update treddy.accounts set synced_at = ${now}, synced_from = ${since}
           where threads_user_id = ${id}`;
@@ -193,8 +197,12 @@ export async function refreshAccount(account: Account, since: Date, until: Date)
     if (error instanceof ThreadsAPIError && error.isAuthError) return expired;
     console.error("stats refresh failed", error instanceof Error ? error.message : error);
     const limited = error instanceof ThreadsAPIError && [4, 17, 32, 613].includes(error.code ?? -1);
-    return (limited ? "Threads' rate limit for this account is reached" : "Threads didn't answer just now") +
-      ", so these are the numbers Treddy last saw.";
+    const reason = limited
+      ? "Threads' rate limit for this account is reached"
+      : error instanceof ThreadsAPIError
+      ? `Threads refused the request ("${error.message}")`
+      : "Threads couldn't be reached";
+    return `${reason}, so these are the numbers Treddy last saw.`;
   }
 }
 

@@ -59,7 +59,16 @@ function fakeThreads(url: URL, init?: RequestInit): Response {
   if (url.pathname === "/v1.0/me") return Response.json({ id: user, username: threads.users[user] });
   if (url.pathname === "/v1.0/me/threads") {
     const since = Number(url.searchParams.get("since")) * 1000;
-    const until = Number(url.searchParams.get("until")) * 1000;
+    // Threads refuses an end in the future, by its own clock: here a little
+    // behind ours.
+    const threadsNow = Math.floor(Date.now() / 1000) - 2;
+    const given = url.searchParams.get("until");
+    if (given !== null && Number(given) > threadsNow) {
+      return Response.json({
+        error: { message: `Parameter until: Timestamp must be less than or equal to ${threadsNow}`, code: 100 },
+      }, { status: 400 });
+    }
+    const until = given === null ? Infinity : Number(given) * 1000;
     const data = threads.posts[user]
       .filter((post) => Date.parse(post.timestamp) >= since && Date.parse(post.timestamp) <= until)
       .map(({ views: _, ...post }) => ({ ...post, media_type: "TEXT_POST", permalink: `https://t/${post.id}` }));
@@ -370,9 +379,16 @@ Deno.test({
         ["m1", "Eat X every day"], ["m2", null], ["m0", null],
       ]);
       assertEquals(owner.totals.views, 1050);
+      assertEquals(owner.warning, undefined);
       assertEquals(owner.followers.now, 42);
       assertEquals(stats.posts_to_link.published.map((post: { post_id: string }) => post.post_id), ["m2"]);
       assertEquals(stats.posts_to_link.planned.length, 3);
+    });
+
+    await t.step("a period in the past ends where it should", async () => {
+      const { accounts } = await call("get_post_stats", { account: "owner", from: soon(-24 * 30), to: soon(-24 * 10) });
+      assertEquals(accounts[0].warning, undefined);
+      assertEquals(accounts[0].posts.map((post: { id: string }) => post.id), ["m0"]);
     });
 
     await t.step("linking gives a post its plan's voice, and can be undone", async () => {

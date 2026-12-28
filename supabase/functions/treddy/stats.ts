@@ -6,7 +6,7 @@ import { isUUID } from "./mcp-auth.ts";
 import { connectionOf, currentBrief } from "./accounts.ts";
 import { localTime } from "./post-blocks.ts";
 import { DAILY_WINDOW_DAYS, mapLimited, refreshAccount } from "./stats-sync.ts";
-import { fetchAccountInsights } from "./threads-api.ts";
+import { fetchAccountInsights, orNull } from "./threads-api.ts";
 import {
   baselines,
   engagementRate,
@@ -182,8 +182,8 @@ async function accountStats(account: Account, from: Date, to: Date) {
   const length = to.getTime() - from.getTime();
   const [activity, before] = token && !account.needs_reauth
     ? await Promise.all([
-      fetchAccountInsights(token, from, to).catch(() => null),
-      fetchAccountInsights(token, new Date(from.getTime() - length), from).catch(() => null),
+      orNull("account insights", fetchAccountInsights(token, from, to)),
+      orNull("earlier account insights", fetchAccountInsights(token, new Date(from.getTime() - length), from)),
     ])
     : [null, null];
   const followers = await sql`

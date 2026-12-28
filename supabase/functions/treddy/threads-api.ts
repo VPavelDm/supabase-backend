@@ -110,13 +110,14 @@ export interface OwnPost {
   is_quote_post: boolean;
 }
 
-/// The user's own top-level posts between two times, newest first, at most
-/// `limit` of them. Replies (and so the follow-ups of a chain) aren't here:
+/// The user's own top-level posts since a time, newest first, at most `limit`
+/// of them. `until` is for periods that ended: Threads refuses an end later
+/// than its own clock says, so "up to now" is asked for with null. Replies (and so the follow-ups of a chain) aren't here:
 /// Threads lists those under /me/replies.
 export async function fetchOwnPosts(
   token: string,
   since: Date,
-  until: Date,
+  until: Date | null,
   limit: number,
 ): Promise<OwnPost[]> {
   const posts: OwnPost[] = [];
@@ -125,7 +126,7 @@ export async function fetchOwnPosts(
     const url = new URL(`${GRAPH}/me/threads`);
     url.searchParams.set("fields", "id,text,timestamp,permalink,media_type,is_quote_post");
     url.searchParams.set("since", String(Math.floor(since.getTime() / 1000)));
-    url.searchParams.set("until", String(Math.ceil(until.getTime() / 1000)));
+    if (until) url.searchParams.set("until", String(Math.floor(until.getTime() / 1000)));
     url.searchParams.set("limit", "100");
     if (after) url.searchParams.set("after", after);
     const body = await parseOrThrow(await fetch(url, authorized(token)));
@@ -194,4 +195,15 @@ export async function fetchFollowerCount(token: string): Promise<number | null> 
   url.searchParams.set("metric", "followers_count");
   const numbers = insightNumbers(await parseOrThrow(await fetch(url, authorized(token))));
   return numbers.followers_count ?? null;
+}
+
+/// For numbers a report can do without: null when Threads refuses, with the
+/// reason in the logs.
+export async function orNull<T>(what: string, request: Promise<T>): Promise<T | null> {
+  try {
+    return await request;
+  } catch (error) {
+    console.error(`${what} unavailable`, error instanceof Error ? error.message : error);
+    return null;
+  }
 }
