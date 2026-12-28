@@ -92,7 +92,7 @@ openai_api_key = "env(OPENAI_API_KEY)"
 
 # Email testing server. Emails sent with the local dev setup are not actually sent - rather, they
 # are monitored, and you can view the emails that would have been sent from the web interface.
-[inbucket]
+[local_smtp]
 enabled = true
 # Port to use for the email testing server web interface.
 port = 54324
@@ -390,7 +390,7 @@ s3_secret_key = "env(S3_SECRET_KEY)"
 # lyncil/<route>, affirmations/<route>) — or per app family: lingo/<route>
 # serves every language-learning app. The legacy single-route Futura functions below stay until
 # old app versions are force-updated away. All deploy with JWT verification
-# off: Treddy's, Lyncil's, Affirmations' and Lingo's routes carry their own auth (sync secret / app
+# off: Treddy's, Lyncil's, Affirmations' and Lingo's routes carry their own auth (connector token / app
 # key / cron secret), and Futura's pass the caller's JWT through to PostgREST
 # where auth.uid() + RLS enforce access.
 [functions.treddy]

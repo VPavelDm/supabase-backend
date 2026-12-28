@@ -5,8 +5,8 @@ This repo (github: VPavelDm/supabase-backend, local:
 the single source of truth for the shared Supabase project
 `ttjzshiaatqvszckjlhw` (org name "Futura"), which hosts several apps on one
 plan. It owns the migration history, every edge function, and the shared
-utilities. App repos (Treddy, Futura iOS, Lyncil iOS, Affirmations iOS, Hutarka iOS) contain no backend
-code — they point here. The Lingo apps' lessons live in this project too, in
+utilities. App repos (Futura iOS, Lyncil iOS, Affirmations iOS, Hutarka iOS) contain no backend
+code — they point here. Treddy has no app: this repo is all of it. The Lingo apps' lessons live in this project too, in
 the `lingo` tables (docs and tooling in `content/lingo/`).
 
 Layout: everything lives under `supabase/` — the CLI's canonical layout. It
@@ -21,7 +21,7 @@ commands from the repo root; files at the root itself are invisible to it.
 | Postgres schema  | one schema per app              | `treddy`                        | `futura` | `lyncil` | `affirmations` | `lingo` |
 | Migrations       | `<timestamp>_<app>_<desc>.sql`  | `*_treddy_*.sql`                | historic names vary | `*_lyncil_*.sql` | `*_affirmations_*.sql` | `*_lingo_*.sql` |
 | Content          | `content/<app>/`                | —                               | —      | —      | —            | `lingo` lesson tables, built live by `lingo.content_bundle(app, learned, language)` (format 2); docs + `check.ts` in `content/lingo/` |
-| Cron jobs        | `<app>-` prefix                 | `treddy-publish-due` (every minute), `treddy-refresh-tokens` (daily), `treddy-cleanup` (daily) | — | `lyncil-cleanup` (daily) | `affirmations-cleanup` (daily) | `lingo-cleanup` (daily) |
+| Cron jobs        | `<app>-` prefix                 | `treddy-refresh-tokens`, `treddy-collect-stats`, `treddy-cleanup` (all daily) | — | `lyncil-cleanup` (daily) | `affirmations-cleanup` (daily) | `lingo-cleanup` (daily) |
 | Vault secrets    | `<app>_` prefix                 | `treddy_cron_secret`            | — | — | — | — |
 | Function secrets | `<APP>_` prefix                 | `TREDDY_*` (see functions/treddy/index.ts) | — | `LYNCIL_*` (see functions/lyncil/index.ts) | `AFFIRMATIONS_*` (see functions/affirmations/index.ts) | `LINGO_*`, one `LINGO_<APP>_APP_KEY` per app (see functions/lingo/index.ts) |
 
@@ -71,10 +71,9 @@ dates are public. Nothing private goes in these tables. Each row names one
 app; an edit reaches every installed copy of that app at its next launch.
 
 **Force-update floors** (`20261106130000_shared_app_config.sql`):
-`public.app_config` (`key`, `value`, `updated_at`), a key/value table that Futura iOS and Treddy
-iOS read at launch straight through PostgREST with the publishable key: rows
-`futura_ios_minimum_version` / `futura_ios_recommended_version` and
-`treddy_ios_minimum_version` / `treddy_ios_recommended_version`, compared with the app's
+`public.app_config` (`key`, `value`, `updated_at`), a key/value table that Futura iOS
+reads at launch straight through PostgREST with the publishable key: rows
+`futura_ios_minimum_version` / `futura_ios_recommended_version`, compared with the app's
 `CFBundleShortVersionString`. It sits in `public` on purpose, against the rule below: the apps
 select the table itself, so it must stay exposed under this exact name. **Don't move or rename
 it**: the apps fail open, so a moved table quietly switches every force update off. `anon` and
@@ -86,41 +85,42 @@ Remote Config (`app_version` on iOS, `android_app_version` on Android), not here
 
 ## Architecture per app
 
-**Treddy** (`treddy` schema: accounts, posts, devices, job_runs, ai_usage):
-the schema is NOT exposed through PostgREST — it holds Threads tokens. Routes
-use the direct Postgres connection (`SUPABASE_DB_URL`, `_shared/db.ts`) and
-carry their own auth: `link` proves ownership with the Threads token,
-issues a sync secret, and returns the account's stored settings (null until
-onboarding was completed somewhere — how the app tells a returning user from
-a new one) and posts; `sync` (a merge, not a mirror: one account may live on several devices — content/schedule are last-write-wins on the device's `edited_at`, publish outcomes are the server's, deletions are `status = 'deleted'` tombstones purged after 30 days; it returns the account's whole post list plus its `settings`, null meaning the device must run the setup questions again)/`settings`/`generate`/`account` (DELETE — full
-removal, cascades posts and devices) take the sync secret as bearer; `generate` pre-link (onboarding) takes the `x-treddy-app-key` header
-instead; `publish-due`/`refresh-tokens` take pg_cron's Vault secret;
-`threads-oauth` is Meta's OAuth redirect target. Generation prompts, model,
-and caps are server-side; the app sends only per-action input, and the user's
-brief + writing samples + planning defaults (posting times, plan days) live in
-`accounts.settings`.
+**Treddy** (`treddy` schema) has no app since 2026-12-29: it is an MCP server
+that Claude or ChatGPT connects to at `https://treddy.lyncil.com/mcp`. It
+reads the owner's Threads statistics and keeps voices, a brief per account
+(goal, instructions, thoughts) and planned posts. **It never publishes**: the
+sign-in asks only for `threads_basic` and `threads_manage_insights`, and no
+code writes to Threads. The schema is NOT exposed through PostgREST (it holds
+Threads tokens); routes use the direct Postgres connection.
 
-Treddy's **MCP connector** (Claude / ChatGPT custom connector) can only
-*suggest* posts: `mcp` inserts `status = 'suggested'` rows, which
-`publish-due` never claims; the user approves them in the app (a device
-moves them to `scheduled`) or dismisses them (`deleted`). `sync`/`link`
-return suggested rows only when the request sends `"suggestions": true` —
-older app builds read an unknown status as scheduled. Its OAuth server
-(`oauth/*`, public clients, PKCE S256, CIMD + DCR, token hashes only) and
-login are reached through the Cloudflare Worker in `workers/treddy-mcp`
-(root `/.well-known` docs and the HTML login page, which Supabase can't
-serve). Users paste `https://treddy.lyncil.com/mcp`: a CloudFront
-distribution in front of the Worker's workers.dev address
-(`workers/treddy-mcp/cloudfront/README.md`), whose origin is the Worker's
-`PUBLIC_ORIGIN` and the function's `TREDDY_MCP_PUBLIC_URL` (unset =
-connector off). Per-IP limits read the caller through `clientIP()`
-(`mcp-auth.ts`): the IP CloudFront saw, relayed by the Worker with
-`TREDDY_RELAY_SECRET`, else the last `x-forwarded-for` entry, never the
-first (the caller writes that one). Unlinked `generate` calls also share
-one daily cap (`UNLINKED_DAILY_CAP`). Login is a pairing: the page shows a code,
-the app confirms it via `mcp-pair/*`; `mcp-grants` lists/revokes
-assistants. Deploy order: migration, then function (it selects new
-columns), then Worker.
+- *Owner and accounts:* `users` → many `accounts`. Signing in is Threads'
+  own OAuth (`threads-login.ts`), allowed for an account already connected or
+  named in `TREDDY_ALLOWED_USERNAMES`; more accounts join through the one-time
+  link of the `connect_account` tool. Disconnecting drops the token and keeps
+  the history. **Every query must be scoped by `user_id`**; the tests check it.
+- *Versions:* `account_briefs` and `voice_versions` get a row per edit,
+  `planned_posts.history` holds earlier texts, removals are `archived_at` /
+  `deleted_at`. The tools promise the user that nothing is lost: keep it so.
+- *Changes* take lists and are all or nothing. The user's approval happens in
+  the chat (server instructions + tool annotations); the server can't see it.
+- *Published posts* are what Threads lists, nothing else. `stats-sync.ts` reads
+  them nightly (`treddy-collect-stats`) and whenever statistics are asked for,
+  links texts identical to a plan, and leaves edited ones to `link_posts`.
+  `post_stats_daily` can't be rebuilt: Threads only gives lifetime totals.
+- *Showing posts:* the text alone in its own code block (`post-blocks.ts`),
+  because that is what chat apps put a copy button on.
+- *Front:* the Cloudflare Worker `workers/treddy-mcp` (root `/.well-known`
+  docs and the sign-in pages, which Supabase can't serve) behind CloudFront
+  (`workers/treddy-mcp/cloudfront/README.md`). Its origin is the Worker's
+  `PUBLIC_ORIGIN` and the function's `TREDDY_MCP_PUBLIC_URL` (unset =
+  connector off). The Meta app's redirect URI is the function's
+  `threads-oauth` route, which forwards to `<origin>/threads/callback`. Per-IP limits read the caller through `clientIP()` (`mcp-auth.ts`):
+  the IP CloudFront saw, relayed with `TREDDY_RELAY_SECRET`, else the last
+  `x-forwarded-for` entry, never the first (the caller writes that one).
+- *Cutting off an assistant:* `update treddy.mcp_grants set revoked_at = now()`.
+- *Tests:* `supabase/functions/treddy/*.test.ts` run the Worker, the routes and
+  a throwaway Postgres together, with only Threads faked; the command is at the
+  top of `treddy.test.ts`. Deploy order: migration, function, Worker.
 
 **Futura** (`futura` schema: capsules, capsule_photos, capsule_voice_notes,
 profiles): routes are thin pass-throughs to `public` RPCs whose bodies
@@ -362,7 +362,7 @@ the app's baked key and an OpenAI key). Anonymous sign-ins are on in
   `select * from treddy.job_runs order by finished_at desc limit 20;`
 - `cron.job_run_details` shows the pg_cron side; `shared-purge-cron-history`
   keeps a week of it.
-- `treddy.ai_usage`, `lyncil.ai_usage`, `affirmations.ai_usage` and
+- `treddy.daily_counts`, `lyncil.ai_usage`, `affirmations.ai_usage` and
   `lingo.ai_usage` back the per-caller daily caps on /generate,
   /generate-lyrics, Affirmations' two routes and Lingo's text-to-speech
   (per user and per app).

@@ -1,7 +1,56 @@
-// Server-side Threads Graph API calls — the same endpoints the app uses,
-// needed here so the cron jobs can publish and refresh without the app.
+// Threads Graph API calls: signing in, keeping the token alive, and reading
+// the account's own posts and numbers. There is deliberately nothing here
+// that writes to Threads, and SCOPES never asks for the right to.
 
 const GRAPH = "https://graph.threads.net/v1.0";
+
+/// Reading posts and their numbers. Never `threads_content_publish`.
+const SCOPES = ["threads_basic", "threads_manage_insights"];
+
+/// Where the browser goes to sign in.
+export function authorizeURL(clientID: string, redirectURI: string, state: string): string {
+  const url = new URL("https://threads.net/oauth/authorize");
+  url.searchParams.set("client_id", clientID);
+  url.searchParams.set("redirect_uri", redirectURI);
+  url.searchParams.set("scope", SCOPES.join(","));
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("state", state);
+  return url.toString();
+}
+
+/// Turns the code Threads sent back into a long-lived (60-day) token.
+export async function exchangeSignInCode(
+  clientID: string,
+  clientSecret: string,
+  redirectURI: string,
+  code: string,
+): Promise<{ accessToken: string; expiresInSeconds: number }> {
+  const short = await parseOrThrow(
+    await fetch("https://graph.threads.net/oauth/access_token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientID,
+        client_secret: clientSecret,
+        grant_type: "authorization_code",
+        redirect_uri: redirectURI,
+        code,
+      }),
+    }),
+  );
+  // A GET, as Meta documents it: a POST to this path is a different request,
+  // which refuses every account with "must be in the list of Threads
+  // testers". The secret stays out of our logs: this URL is never logged.
+  const url = new URL("https://graph.threads.net/access_token");
+  url.searchParams.set("grant_type", "th_exchange_token");
+  url.searchParams.set("client_secret", clientSecret);
+  url.searchParams.set("access_token", String(short.access_token));
+  const long = await parseOrThrow(await fetch(url));
+  return {
+    accessToken: String(long.access_token),
+    expiresInSeconds: Number(long.expires_in ?? 60 * 60 * 24 * 60),
+  };
+}
 
 /// The token goes in a header, never the URL: URLs end up in logs.
 function authorized(token: string, method = "GET"): RequestInit {
@@ -38,62 +87,6 @@ export async function fetchProfile(
   return { id: String(body.id), username: String(body.username ?? "") };
 }
 
-/// Meta needs a moment before something it just took from us is usable,
-/// and says so in two ways: the container isn't ready yet, or — while it is
-/// still propagating — that the resource doesn't exist at all. The second
-/// wording is what most failed autoposts turn out to be.
-const NOT_READY_YET = /not ready|not available|try again|does not exist|unknown error/i;
-
-function isTransient(error: unknown): boolean {
-  if (error instanceof ThreadsAPIError && error.isAuthError) return false;
-  const message = error instanceof Error ? error.message : String(error);
-  return NOT_READY_YET.test(message) ||
-    (error instanceof ThreadsAPIError && error.code === null);
-}
-
-/// Repeats one publish step while Meta says what it needs isn't there yet,
-/// pausing longer before each attempt.
-async function retryingWhileNotReady<T>(step: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await step();
-    } catch (error) {
-      if (!isTransient(error) || attempt >= 4) throw error;
-      await new Promise((resolve) => setTimeout(resolve, attempt * 3000));
-    }
-  }
-}
-
-/// Two-step publish: create a TEXT container, then publish it.
-/// Returns the published media ID.
-/// Publishes one text post; with `replyToID` it answers that post, which is
-/// how a chain's posts hang one under the other.
-export async function publishPost(
-  token: string,
-  text: string,
-  replyToID: string | null = null,
-): Promise<string> {
-  const create = new URL(`${GRAPH}/me/threads`);
-  create.searchParams.set("media_type", "TEXT");
-  create.searchParams.set("text", text);
-  if (replyToID) create.searchParams.set("reply_to_id", replyToID);
-  // A container publishes nothing on its own, so this step may be retried
-  // freely; an abandoned container expires on Meta's side.
-  const container = await retryingWhileNotReady(async () =>
-    await parseOrThrow(await fetch(create, authorized(token, "POST")))
-  );
-
-  const publish = new URL(`${GRAPH}/me/threads_publish`);
-  publish.searchParams.set("creation_id", String(container.id));
-
-  // Retrying the publish step is safe: it targets the container we already
-  // created, so it can never produce a second post.
-  const published = await retryingWhileNotReady(async () =>
-    await parseOrThrow(await fetch(publish, authorized(token, "POST")))
-  );
-  return String(published.id);
-}
-
 export async function refreshToken(
   token: string,
 ): Promise<{ accessToken: string; expiresInSeconds: number }> {
@@ -106,7 +99,7 @@ export async function refreshToken(
   };
 }
 
-// MARK: - Reading the user's own posts and their numbers (the MCP stats tool)
+// MARK: - Reading the account's own posts and their numbers
 
 export interface OwnPost {
   id: string;
@@ -117,16 +110,22 @@ export interface OwnPost {
   is_quote_post: boolean;
 }
 
-/// The user's own top-level posts since `since`, newest first, at most
+/// The user's own top-level posts between two times, newest first, at most
 /// `limit` of them. Replies (and so the follow-ups of a chain) aren't here:
 /// Threads lists those under /me/replies.
-export async function fetchOwnPosts(token: string, since: Date, limit: number): Promise<OwnPost[]> {
+export async function fetchOwnPosts(
+  token: string,
+  since: Date,
+  until: Date,
+  limit: number,
+): Promise<OwnPost[]> {
   const posts: OwnPost[] = [];
   let after: string | null = null;
   while (posts.length < limit) {
     const url = new URL(`${GRAPH}/me/threads`);
     url.searchParams.set("fields", "id,text,timestamp,permalink,media_type,is_quote_post");
     url.searchParams.set("since", String(Math.floor(since.getTime() / 1000)));
+    url.searchParams.set("until", String(Math.ceil(until.getTime() / 1000)));
     url.searchParams.set("limit", "100");
     if (after) url.searchParams.set("after", after);
     const body = await parseOrThrow(await fetch(url, authorized(token)));
@@ -165,7 +164,7 @@ function insightNumbers(body: Record<string, unknown>): Record<string, number> {
   return numbers;
 }
 
-export const POST_METRICS = ["views", "likes", "replies", "reposts", "quotes", "shares"] as const;
+const POST_METRICS = ["views", "likes", "replies", "reposts", "quotes", "shares"] as const;
 
 /// Lifetime numbers of one of the user's posts (needs threads_manage_insights).
 export async function fetchPostInsights(token: string, mediaID: string): Promise<Record<string, number>> {

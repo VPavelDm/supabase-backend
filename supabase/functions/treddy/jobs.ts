@@ -1,4 +1,4 @@
-// Every cron run leaves a row in treddy.job_runs, so autoposting health is
+// Every cron run leaves a row in treddy.job_runs, so their health is
 // one query away instead of a dig through function logs.
 
 import { sql } from "./db.ts";

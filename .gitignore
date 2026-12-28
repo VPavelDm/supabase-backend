@@ -23,3 +23,6 @@ supabase/snippets/*.mp3
 
 # CloudFront configs generated with secrets in them (workers/treddy-mcp/cloudfront)
 workers/treddy-mcp/cloudfront/*.json
+
+# Wrangler cache, names the Cloudflare account
+.wrangler/

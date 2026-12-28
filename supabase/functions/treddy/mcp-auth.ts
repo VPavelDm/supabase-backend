@@ -11,7 +11,7 @@ import { sql } from "./db.ts";
 
 export const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 export const REFRESH_TOKEN_TTL_DAYS = 60;
-export const SCOPE = "treddy.suggest";
+export const SCOPE = "treddy";
 
 /// The connector's public origin, https://treddy.lyncil.com (CloudFront in
 /// front of the Worker) — null when the secret isn't set, which turns the
@@ -77,9 +77,8 @@ export async function pkceMatches(verifier: string, challenge: string): Promise<
 
 export interface Grant {
   id: string;
-  threads_user_id: string;
-  client_id: string;
-  client_name: string;
+  /// The owner: every Threads account and voice of theirs is in reach.
+  user_id: string;
   last_used_at: Date | null;
 }
 
@@ -88,37 +87,27 @@ export async function grantForBearer(req: Request): Promise<Grant | null> {
   const token = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
   if (!token || !token.startsWith("tmcp_") || token.length > 100) return null;
   const rows = await sql`
-    select g.id, g.threads_user_id, g.client_id, c.client_name, g.last_used_at
-    from treddy.mcp_grants g
-    join treddy.mcp_clients c on c.client_id = g.client_id
-    where g.access_token_hash = ${await sha256Hex(token)}
-      and g.revoked_at is null
-      and g.access_expires_at > now()`;
+    select id, user_id, last_used_at from treddy.mcp_grants
+    where access_token_hash = ${await sha256Hex(token)}
+      and revoked_at is null
+      and access_expires_at > now()`;
   if (rows.length === 0) return null;
   const grant = rows[0] as unknown as Grant;
-  // "Last used" is for the app's list, not an audit log: one write per few
-  // minutes is plenty.
+  // One write per few minutes is plenty for "last used".
   if (!grant.last_used_at || Date.now() - new Date(grant.last_used_at).getTime() > 5 * 60_000) {
     await sql`update treddy.mcp_grants set last_used_at = now() where id = ${grant.id}`;
   }
   return grant;
 }
 
-/// Counts one use of a daily allowance in treddy.ai_usage (the table
-/// /generate's cap uses); false once the allowance is spent.
+/// Counts one use of a daily allowance; false once it is spent.
 export async function withinDailyCap(caller: string, cap: number): Promise<boolean> {
   const rows = await sql`
-    insert into treddy.ai_usage (caller, day, count)
+    insert into treddy.daily_counts (caller, day, count)
     values (${caller}, current_date, 1)
-    on conflict (caller, day) do update set count = treddy.ai_usage.count + 1
+    on conflict (caller, day) do update set count = treddy.daily_counts.count + 1
     returning count`;
   return Number(rows[0].count) <= cap;
-}
-
-export async function dailyCount(caller: string): Promise<number> {
-  const rows = await sql`
-    select count from treddy.ai_usage where caller = ${caller} and day = current_date`;
-  return rows.length > 0 ? Number(rows[0].count) : 0;
 }
 
 export function isUUID(value: unknown): value is string {

@@ -2,8 +2,9 @@
 //
 //   GET  /.well-known/oauth-protected-resource[/mcp]  RFC 9728
 //   GET  /.well-known/oauth-authorization-server       RFC 8414
-//   GET  /authorize          login page: shows the pairing code, polls
-//   POST /authorize/status   → treddy/oauth/authorize-status
+//   GET  /authorize          who is asking, and a button to sign in with Threads
+//   GET  /connect?t=…        the same for adding a Threads account (one-time link)
+//   GET  /threads/callback   back from Threads → treddy/oauth/threads-callback
 //   POST /token              → treddy/oauth/token
 //   POST /register           → treddy/oauth/register
 //   POST /mcp                → treddy/mcp
@@ -18,7 +19,11 @@
 // RELAY_SECRET (x-treddy-relay-secret); the IP is believed only with the
 // secret, and passed on to the function with it.
 
-const SCOPE = "treddy.suggest";
+const SCOPE = "treddy";
+
+/// Ties a trip to Threads and back to the browser that began it. The __Host-
+/// prefix keeps any other lyncil.com page from setting it.
+const LOGIN_COOKIE = "__Host-treddy_login";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -128,25 +133,18 @@ const STYLE = `
   .who { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; padding: 4px 10px;
          border-radius: 999px; border: 1px solid var(--line); margin-bottom: 18px; }
   .verified { color: #7ee2a8; } .unverified { color: var(--warn); }
-  .code { font: 600 40px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em;
-          text-align: center; padding: 22px 0; margin: 6px 0 18px; border-radius: 20px;
-          background: rgba(90,122,255,.14); border: 1px solid rgba(90,122,255,.45); user-select: all; }
-  ol { margin: 0 0 18px; padding-left: 20px; color: var(--muted); } li { margin: 4px 0; }
-  .status { font-size: 14px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.4s infinite; }
-  @keyframes pulse { 50% { opacity: .25; } }
+  .button { display: block; text-align: center; text-decoration: none; font-weight: 600; padding: 14px;
+            border-radius: 999px; background: var(--text); color: #07080d; margin: 6px 0 10px; }
+  .cancel { display: block; text-align: center; color: var(--muted); font-size: 14px; padding: 8px; }
   .note { font-size: 13px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 `;
 
-function page(title, body, nonce, script = "") {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+function htmlPage(title, body, status = 200, headers = {}) {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>${escapeHTML(title)}</title><style>${STYLE}</style></head>
-<body><main>${body}</main>${script ? `<script nonce="${nonce}">${script}</script>` : ""}</body></html>`;
-}
-
-function htmlResponse(html, nonce, status = 200) {
+<body><main>${body}</main></body></html>`;
   return new Response(html, {
     status,
     headers: {
@@ -155,93 +153,87 @@ function htmlResponse(html, nonce, status = 200) {
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
       "Content-Security-Policy":
-        `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; ` +
-        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      ...headers,
     },
   });
 }
 
-function errorPage(message, nonce, status = 400) {
-  return htmlResponse(
-    page("Treddy", `<h1>Can't connect</h1><p>${escapeHTML(message)}</p>`, nonce),
-    nonce,
-    status,
-  );
+function errorPage(message, status = 400) {
+  return htmlPage("Treddy", `<h1>That didn't work</h1><p>${escapeHTML(message)}</p>`, status);
 }
 
-async function authorize(env, url) {
-  const nonce = crypto.randomUUID().replace(/-/g, "");
-  const params = Object.fromEntries(url.searchParams);
-  let start;
+/// Asks the function what to show; null when it can't be reached.
+async function ask(env, route, body) {
   try {
-    const response = await fetch(`${env.FUNCTION_URL}/oauth/authorize-start`, {
+    const response = await fetch(`${env.FUNCTION_URL}/${route}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
+      body: JSON.stringify(body),
     });
-    start = await response.json();
+    return await response.json();
   } catch {
-    return errorPage("Treddy is unreachable right now. Try again in a minute.", nonce, 502);
+    return null;
   }
-  if (start.page === "redirect") return Response.redirect(start.redirect, 302);
-  if (start.page !== "code") return errorPage(start.error_description ?? "Something went wrong.", nonce);
+}
 
-  const who = start.verified_host
-    ? `<span class="who verified">✓ ${escapeHTML(start.client_name)} · ${escapeHTML(start.verified_host)}</span>`
-    : `<span class="who unverified">Unverified app “${escapeHTML(start.client_name)}” · returns to ${escapeHTML(start.redirect_host)}</span>`;
-  const body = `
+function redirect(location, headers = {}) {
+  return new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "no-store", ...headers } });
+}
+
+/// Pages that answer everything but a sign-in the same way.
+function otherwise(answer) {
+  if (!answer) return errorPage("Treddy is unreachable right now. Try again in a minute.", 502);
+  if (answer.page === "redirect") return redirect(answer.redirect);
+  return errorPage(answer.error_description ?? "Something went wrong. Start again from the chat.");
+}
+
+function loginCookie(secret) {
+  return { "Set-Cookie": `${LOGIN_COOKIE}=${secret}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` };
+}
+
+const CLEAR_COOKIE = { "Set-Cookie": `${LOGIN_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` };
+
+async function authorize(env, url) {
+  const answer = await ask(env, "oauth/authorize-start", Object.fromEntries(url.searchParams));
+  if (answer?.page !== "signin") return otherwise(answer);
+  const who = answer.verified_host
+    ? `<span class="who verified">✓ ${escapeHTML(answer.client_name)} · ${escapeHTML(answer.verified_host)}</span>`
+    : `<span class="who unverified">Unverified app “${escapeHTML(answer.client_name)}” · returns to ${escapeHTML(answer.redirect_host)}</span>`;
+  return htmlPage("Connect to Treddy", `
     <h1>Connect to Treddy</h1>
-    <p>This lets the app read your planning context and your posts' stats, and suggest posts. Nothing is posted until you approve it in Treddy.</p>
+    <p>This app will be able to read your Threads statistics and to read and change your voices, account briefs and planned posts, for every account in Treddy. It can't post to Threads.</p>
     ${who}
-    <div class="code" id="code">${escapeHTML(start.user_code)}</div>
-    <ol>
-      <li>Open <b>Treddy</b> on your iPhone.</li>
-      <li>Go to <b>Settings → Assistants → Connect</b>.</li>
-      <li>Enter this code and tap <b>Allow</b>.</li>
-    </ol>
-    <div class="status" id="status"><span class="dot"></span><span>Waiting for you in Treddy…</span></div>
-    <p class="note">Didn't start this yourself just now? Close this page and don't enter the code.</p>`;
+    <a class="button" href="${escapeHTML(answer.threads_url)}">Continue with Threads</a>
+    <a class="cancel" href="${escapeHTML(answer.cancel_url)}">Cancel</a>
+    <p class="note">Sign in with an account that is already in Treddy. Didn't start this yourself just now? Close this page.</p>`,
+    200, loginCookie(answer.browser_secret));
+}
 
-  const poll = JSON.stringify({ pairing_id: start.pairing_id, poll_secret: start.poll_secret })
-    .replace(/</g, "\\u003c");
-  const script = `
-    const poll = ${poll};
-    const status = document.getElementById("status");
-    const deadline = Date.now() + ${Number(start.expires_in) || 600} * 1000;
-    // Every poll is a function run: every 3 s, and none while the tab is in
-    // the background — coming back to it checks at once.
-    const INTERVAL = 3000;
-    let timer = null;
-    function schedule(delay) {
-      clearTimeout(timer);
-      timer = document.hidden ? null : setTimeout(tick, delay);
-    }
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) { clearTimeout(timer); timer = null; } else if (!timer) schedule(0);
-    });
-    async function tick() {
-      timer = null;
-      if (Date.now() > deadline) return expired();
-      try {
-        const r = await fetch("/authorize/status", { method: "POST",
-          headers: { "Content-Type": "application/json" }, body: JSON.stringify(poll) });
-        const s = await r.json();
-        if ((s.status === "approved" || s.status === "denied") && s.redirect) {
-          status.textContent = s.status === "approved" ? "Connected. Returning…" : "Declined. Returning…";
-          return location.replace(s.redirect);
-        }
-        if (s.status === "expired" || s.status === "done") return expired();
-      } catch {}
-      schedule(INTERVAL);
-    }
-    function expired() {
-      clearTimeout(timer);
-      timer = -1;
-      status.textContent = "This code expired. Start connecting again from Claude or ChatGPT.";
-      document.getElementById("code").style.opacity = ".35";
-    }
-    schedule(INTERVAL);`;
-  return htmlResponse(page("Connect to Treddy", body, nonce, script), nonce);
+async function connect(env, url) {
+  const answer = await ask(env, "connect/start", { token: url.searchParams.get("t") });
+  if (answer?.page !== "connect") return otherwise(answer);
+  return htmlPage("Add a Threads account", `
+    <h1>Add a Threads account</h1>
+    <p>Threads signs in whichever account this browser is using. To add a different one, switch to it on threads.com first, then continue.</p>
+    <a class="button" href="${escapeHTML(answer.threads_url)}">Continue with Threads</a>
+    <p class="note">Treddy reads the account's posts and statistics. It can't post. Only continue if you asked for this link in your own chat.</p>`,
+    200, loginCookie(answer.browser_secret));
+}
+
+async function threadsCallback(request, env, url) {
+  const cookie = (request.headers.get("cookie") ?? "").split(/;\s*/)
+    .find((entry) => entry.startsWith(`${LOGIN_COOKIE}=`))?.slice(LOGIN_COOKIE.length + 1);
+  const answer = await ask(env, "oauth/threads-callback", {
+    state: url.searchParams.get("state"),
+    code: url.searchParams.get("code"),
+    browser_secret: cookie,
+  });
+  if (answer?.page === "redirect") return redirect(answer.redirect, CLEAR_COOKIE);
+  if (answer?.page !== "connected") return otherwise(answer);
+  return htmlPage("Connected", `
+    <h1>@${escapeHTML(answer.username)} is connected</h1>
+    <p>You can close this page and go back to the chat.</p>`, 200, CLEAR_COOKIE);
 }
 
 export default {
@@ -260,6 +252,8 @@ export default {
         return jsonResponse(authorizationServer(origin), 200, { "Cache-Control": "max-age=3600" });
       }
       if (path === "/authorize") return authorize(env, url);
+      if (path === "/connect") return connect(env, url);
+      if (path === "/threads/callback") return threadsCallback(request, env, url);
       if (path === "/") {
         return new Response(`Treddy MCP connector. Add ${origin}/mcp as a custom connector in Claude or ChatGPT.\n`, {
           headers: { "Content-Type": "text/plain; charset=utf-8" },
@@ -274,7 +268,6 @@ export default {
         return hasAccessToken(request) ? proxy(request, env, "mcp") : unauthorized(origin);
       }
       if (path === "/token") return proxy(request, env, "oauth/token");
-      if (path === "/authorize/status") return proxy(request, env, "oauth/authorize-status");
       if (path === "/register") {
         return proxy(request, env, "oauth/register", {
           "x-treddy-client-ip": viewerIP(request, env),

@@ -7,23 +7,20 @@
 // Dynamic Client Registration (anyone may register and pick any name, so
 // those are shown to the user as unverified, by redirect host).
 //
-// Login is a pairing instead of a password: authorize-start (called by the
-// Worker's /authorize page) creates a pairing with a short code, the user
-// types the code into Treddy, which approves it (mcp-pair.ts), and the
-// page — polling authorize-status — then sends the browser back to the
-// client with an authorization code.
+// Login is Threads' own sign-in (threads-login.ts): the Worker's /authorize
+// page says which assistant is asking, its button goes to Threads, and
+// coming back from there mints the authorization code.
 //
 // Routes (the Worker proxies its public paths here):
 //   POST oauth/register          ← /register   (RFC 7591)
 //   POST oauth/authorize-start   ← /authorize  (the Worker renders the page)
-//   POST oauth/authorize-status  ← /authorize/status (the page polls it)
 //   POST oauth/token             ← /token
 
 import { sql } from "./db.ts";
 import { corsHeaders } from "../_shared/cors.ts";
+import { beginThreadsLogin, withParams } from "./threads-login.ts";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
-  isUUID,
   pkceMatches,
   publicURL,
   randomToken,
@@ -35,14 +32,11 @@ import {
   withinDailyCap,
 } from "./mcp-auth.ts";
 
-const PAIRING_MINUTES = 10;
-const AUTH_CODE_SECONDS = 60;
 /// A client that races two refreshes with the same token gets a plain error
 /// for the loser inside this window; outside it, a reused refresh token
 /// means a copy leaked and the grant is revoked.
 const REFRESH_REUSE_GRACE_SECONDS = 120;
 const MAX_REGISTRATIONS_PER_IP_PER_DAY = 20;
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no I, O, 0, 1
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 interface Client {
@@ -213,23 +207,10 @@ export async function handleRegister(req: Request): Promise<Response> {
   }, 201);
 }
 
-// MARK: - Authorization (pairing)
-
-function userCode(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(6));
-  return Array.from(bytes, (byte) => CODE_ALPHABET[byte % CODE_ALPHABET.length]).join("");
-}
-
-function withParams(uri: string, params: Record<string, string | null | undefined>): string {
-  const url = new URL(uri);
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== null && value !== undefined) url.searchParams.set(key, value);
-  }
-  return url.toString();
-}
+// MARK: - Authorization
 
 /// The Worker forwards /authorize's query parameters as JSON. Answers with
-/// what the page should do: show the pairing code, show an error (the
+/// what the page should do: offer the Threads sign-in, show an error (the
 /// client or its redirect can't be trusted, so no redirect), or send the
 /// browser back to the client with an OAuth error.
 export async function handleAuthorizeStart(req: Request): Promise<Response> {
@@ -265,81 +246,25 @@ export async function handleAuthorizeStart(req: Request): Promise<Response> {
     return back("invalid_target", "Unknown resource");
   }
 
-  const pollSecret = randomToken("poll_");
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const code = userCode();
-    try {
-      const rows = await sql`
-        insert into treddy.mcp_pairings
-          (user_code, poll_secret_hash, client_id, redirect_uri, code_challenge, state,
-           resource, expires_at)
-        values (${code}, ${await sha256Hex(pollSecret)}, ${client.client_id}, ${redirect},
-                ${challenge}, ${state}, ${resource},
-                now() + make_interval(mins => ${PAIRING_MINUTES}))
-        returning id`;
-      return oauthJSON({
-        page: "code",
-        pairing_id: rows[0].id,
-        poll_secret: pollSecret,
-        user_code: `${code.slice(0, 3)}-${code.slice(3)}`,
-        client_name: client.client_name,
-        verified_host: client.verified_host,
-        redirect_host: new URL(redirect).host,
-        expires_in: PAIRING_MINUTES * 60,
-      });
-    } catch (error) {
-      // A pending pairing already holds this code: draw another.
-      if ((error as { code?: string }).code !== "23505") throw error;
-    }
-  }
-  return oauthJSON({ page: "error", error_description: "Please try again." }, 500);
-}
-
-/// Polled by the login page. Once the user allowed the pairing in the app,
-/// the first poll mints the single-use authorization code and hands back
-/// the redirect that carries it.
-export async function handleAuthorizeStatus(req: Request): Promise<Response> {
-  const body = await req.json().catch(() => null);
-  if (!isUUID(body?.pairing_id) || typeof body?.poll_secret !== "string") {
-    return oauthJSON({ status: "expired" }, 400);
-  }
-  const rows = await sql`
-    select status, redirect_uri, state, expires_at < now() as expired
-    from treddy.mcp_pairings
-    where id = ${body.pairing_id} and poll_secret_hash = ${await sha256Hex(body.poll_secret)}`;
-  const pairing = rows[0];
-  if (!pairing) return oauthJSON({ status: "expired" }, 404);
-
-  switch (pairing.status) {
-    case "pending":
-      return oauthJSON({ status: pairing.expired ? "expired" : "pending" });
-    case "denied":
-      return oauthJSON({
-        status: "denied",
-        redirect: withParams(pairing.redirect_uri, {
-          error: "access_denied",
-          error_description: "Declined in Treddy",
-          state: pairing.state,
-        }),
-      });
-    case "approved": {
-      const code = randomToken("code_");
-      const issued = await sql`
-        update treddy.mcp_pairings
-        set status = 'issued',
-            auth_code_hash = ${await sha256Hex(code)},
-            auth_code_expires_at = now() + make_interval(secs => ${AUTH_CODE_SECONDS})
-        where id = ${body.pairing_id} and status = 'approved'
-        returning redirect_uri, state`;
-      if (issued.length === 0) return oauthJSON({ status: "done" });
-      return oauthJSON({
-        status: "approved",
-        redirect: withParams(issued[0].redirect_uri, { code, state: issued[0].state }),
-      });
-    }
-    default:
-      return oauthJSON({ status: "done" });
-  }
+  const login = await beginThreadsLogin();
+  await sql`
+    insert into treddy.login_flows
+      (kind, state_hash, browser_hash, client_id, redirect_uri, code_challenge, client_state, resource)
+    values ('authorize', ${login.stateHash}, ${login.browserHash}, ${client.client_id}, ${redirect},
+            ${challenge}, ${state}, ${resource})`;
+  return oauthJSON({
+    page: "signin",
+    threads_url: login.threadsURL,
+    browser_secret: login.browserSecret,
+    cancel_url: withParams(redirect, {
+      error: "access_denied",
+      error_description: "Cancelled",
+      state,
+    }),
+    client_name: client.client_name,
+    verified_host: client.verified_host,
+    redirect_host: new URL(redirect).host,
+  });
 }
 
 // MARK: - Token
@@ -429,26 +354,26 @@ async function exchangeCode(params: URLSearchParams, clientID: string, base: str
 
   // Spending the code first: whatever fails below, it can't be tried twice.
   const rows = await sql`
-    update treddy.mcp_pairings set status = 'used'
+    update treddy.login_flows set status = 'used'
     where auth_code_hash = ${codeHash} and status = 'issued' and auth_code_expires_at > now()
-    returning id, client_id, redirect_uri, code_challenge, resource, threads_user_id`;
-  const pairing = rows[0];
-  if (!pairing) {
+    returning id, client_id, redirect_uri, code_challenge, resource, user_id`;
+  const flow = rows[0];
+  if (!flow) {
     // A code presented again was intercepted somewhere: the grant it
     // already bought is cut off (RFC 6749 §4.1.2).
     await sql`
       update treddy.mcp_grants set revoked_at = now()
       where revoked_at is null and id = (
-        select grant_id from treddy.mcp_pairings
+        select grant_id from treddy.login_flows
         where auth_code_hash = ${codeHash} and status = 'used')`;
     return oauthError("invalid_grant", "Code is invalid, expired or already used");
   }
   const resource = params.get("resource");
   if (
-    pairing.client_id !== clientID ||
-    pairing.redirect_uri !== params.get("redirect_uri") ||
+    flow.client_id !== clientID ||
+    flow.redirect_uri !== params.get("redirect_uri") ||
     (resource !== null && !sameResource(resource, resourceURL(base))) ||
-    !(await pkceMatches(verifier, pairing.code_challenge))
+    !(await pkceMatches(verifier, flow.code_challenge))
   ) {
     return oauthError("invalid_grant", "Code does not match this request");
   }
@@ -456,13 +381,13 @@ async function exchangeCode(params: URLSearchParams, clientID: string, base: str
   const tokens = await issueTokens();
   const grant = await sql`
     insert into treddy.mcp_grants
-      (threads_user_id, client_id, resource, access_token_hash, access_expires_at,
+      (user_id, client_id, resource, access_token_hash, access_expires_at,
        refresh_token_hash, refresh_expires_at)
-    values (${pairing.threads_user_id}, ${clientID}, ${pairing.resource}, ${tokens.accessHash},
+    values (${flow.user_id}, ${clientID}, ${flow.resource}, ${tokens.accessHash},
             now() + make_interval(secs => ${ACCESS_TOKEN_TTL_SECONDS}), ${tokens.refreshHash},
             now() + make_interval(days => ${REFRESH_TOKEN_TTL_DAYS}))
     returning id`;
-  await sql`update treddy.mcp_pairings set grant_id = ${grant[0].id} where id = ${pairing.id}`;
+  await sql`update treddy.login_flows set grant_id = ${grant[0].id} where id = ${flow.id}`;
   return tokenResponse(tokens.access, tokens.refresh);
 }
 

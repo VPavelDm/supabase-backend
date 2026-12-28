@@ -29,7 +29,7 @@
 import { parseArgs } from "jsr:@std/cli@1/parse-args";
 
 const LINGO_CATALOG = "the Lingo course, the same for every learner";
-const TREDDY = "keyed by the Threads account; Treddy never creates Supabase users";
+const TREDDY = "keyed by Treddy's own users table; Treddy never creates Supabase users";
 
 /** Tables that hold nothing of a Supabase user's, and why. */
 const NOT_PER_USER: Record<string, string> = {
@@ -50,14 +50,21 @@ const NOT_PER_USER: Record<string, string> = {
   "public.app_config": "app configuration, one row per app",
   "shared.offer_rules": "offer configuration shared by the apps",
   "shared.offer_seasons": "offer configuration shared by the apps",
+  "treddy.account_briefs": TREDDY,
+  "treddy.account_stats_daily": TREDDY,
   "treddy.accounts": TREDDY,
-  "treddy.ai_usage": TREDDY,
-  "treddy.devices": TREDDY,
+  "treddy.daily_counts": TREDDY,
   "treddy.job_runs": "Treddy's scheduler log",
+  "treddy.login_flows": TREDDY,
   "treddy.mcp_clients": TREDDY,
   "treddy.mcp_grants": TREDDY,
-  "treddy.mcp_pairings": TREDDY,
-  "treddy.posts": TREDDY,
+  "treddy.planned_posts": TREDDY,
+  "treddy.plans": TREDDY,
+  "treddy.post_stats_daily": TREDDY,
+  "treddy.published_posts": TREDDY,
+  "treddy.users": TREDDY,
+  "treddy.voice_versions": TREDDY,
+  "treddy.voices": TREDDY,
 };
 
 /** Buckets keyed by content, not by user. */
@@ -189,7 +196,7 @@ async function readCatalog(target: string[]): Promise<Catalog> {
 
 async function main() {
   const args = parseArgs(Deno.args, { boolean: ["linked", "local"], string: ["db-url", "erase-user"] });
-  const target = args.local ? ["--local"] : args["db-url"] ? ["--db-url", args["db-url"]] : ["--linked"];
+  const target = args.local ? ["--local"] : args["db-url"] ? ["--db-url", args["db-url"]] : ["--linked", "--read-only"];
   try {
     await check(target, args["erase-user"] ?? ERASE_USER);
   } catch (e) {

@@ -1,12 +1,11 @@
 // Keeps stored Threads tokens alive. Long-lived tokens last 60 days; pg_cron
 // runs this daily (job `treddy-refresh-tokens`) and refreshes any token in
-// its last 30 days. A token Threads no longer accepts flags the account and
-// pushes a "reconnect" prompt so autoposting doesn't die silently. Every run
-// leaves a row in treddy.job_runs.
+// its last 30 days. A token Threads no longer accepts flags the account, and
+// the connector's tools then say so in the next chat. Every run leaves a row
+// in treddy.job_runs.
 
 import { isCronCall, json, sql } from "./db.ts";
 import { refreshToken, ThreadsAPIError } from "./threads-api.ts";
-import { notifyDevices } from "./notify.ts";
 import { recordJobRun } from "./jobs.ts";
 
 export async function handleRefreshTokens(req: Request): Promise<Response> {
@@ -19,7 +18,8 @@ export async function handleRefreshTokens(req: Request): Promise<Response> {
     const accounts = await sql`
       select threads_user_id, access_token
       from treddy.accounts
-      where not needs_reauth
+      where access_token is not null
+        and not needs_reauth
         and token_expires_at < now() + interval '30 days'`;
 
     for (const account of accounts) {
@@ -41,9 +41,6 @@ export async function handleRefreshTokens(req: Request): Promise<Response> {
             set needs_reauth = true, updated_at = now()
             where threads_user_id = ${account.threads_user_id}`;
           expired += 1;
-          await notifyDevices(account.threads_user_id, "reconnect", null, {
-            route: "reconnect",
-          });
         }
         // Any other failure (network, Threads hiccup): leave the token in
         // place — tomorrow's run tries again well before expiry.
